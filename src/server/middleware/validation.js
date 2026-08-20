@@ -80,6 +80,14 @@ const userLoginSchema = Joi.object({
   password: Joi.string().required()
 });
 
+const userUpdateSchema = Joi.object({
+  name: Joi.string().min(2).max(100).optional(),
+  email: Joi.string().email().optional(),
+  profile: Joi.object().optional(),
+  avatar: Joi.string().uri().optional(),
+  preferences: Joi.object().optional()
+});
+
 // Transaction validation schemas
 const purchaseSchema = Joi.object({
   assetId: Joi.string().required(),
@@ -156,6 +164,17 @@ const validateUserLogin = (req, res, next) => {
   next();
 };
 
+const validateUserUpdate = (req, res, next) => {
+  const { error } = userUpdateSchema.validate(req.body);
+  if (error) {
+    return res.status(400).json({ 
+      error: 'Validation error', 
+      details: error.details.map(detail => detail.message) 
+    });
+  }
+  next();
+};
+
 const validatePurchase = (req, res, next) => {
   const { error } = purchaseSchema.validate(req.body);
   if (error) {
@@ -208,6 +227,7 @@ module.exports = {
   validateAssetUpdate,
   validateUserRegistration,
   validateUserLogin,
+  validateUserUpdate,
   validatePurchase,
   validateBid,
   validateValidatorApplication,
@@ -217,6 +237,7 @@ module.exports = {
     assetUpdateSchema,
     userRegistrationSchema,
     userLoginSchema,
+    userUpdateSchema,
     purchaseSchema,
     bidSchema,
     validatorApplicationSchema

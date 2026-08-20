@@ -95,10 +95,12 @@ const requestId = (req, res, next) => {
 const responseTime = (req, res, next) => {
   const start = Date.now();
   
-  res.on('finish', () => {
+  const originalWriteHead = res.writeHead;
+  res.writeHead = function (...args) {
     const duration = Date.now() - start;
     res.setHeader('X-Response-Time', `${duration}ms`);
-  });
+    return originalWriteHead.apply(this, args);
+  };
   
   next();
 };

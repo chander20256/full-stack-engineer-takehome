@@ -74,6 +74,14 @@ router.get('/:id', (req, res) => {
     if (!asset) {
       return res.status(404).json({ error: 'Asset not found' });
     }
+    
+    // Increment views count safely (supporting class prototype methods and direct updates)
+    if (typeof asset.incrementViews === 'function') {
+      asset.incrementViews();
+    } else {
+      asset.views = (asset.views || 0) + 1;
+    }
+
     res.json(asset);
   } catch (error) {
     console.error('Error fetching asset:', error);

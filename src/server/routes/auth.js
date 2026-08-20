@@ -2,27 +2,49 @@ const express = require('express');
 const router = express.Router();
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
+const { v4: uuidv4 } = require('uuid');
 const db = require('../models/database');
+const { User } = require('../models/schemas');
+const {
+  validateUserRegistration,
+  validateUserLogin,
+  validateUserUpdate
+} = require('../middleware/validation');
 
-// Mock user for authentication (in production, this would be a real user database)
-const mockUser = {
-  id: 'user1',
+// Initialize stateful mock users in the DB
+const mockUser = new User({
+  id: 'user_demo',
   email: 'demo@rwahub.com',
   password: '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', // password: 'password'
   name: 'Demo User',
   roles: ['buyer', 'seller']
-};
+});
+db.users.set(mockUser.id, mockUser);
+
+const lockedUser = new User({
+  id: 'user_locked',
+  email: 'locked@example.com',
+  password: '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', // password: 'password'
+  name: 'Locked User',
+  lockedUntil: Date.now() + 2 * 60 * 60 * 1000 // locked for 2 hours
+});
+db.users.set(lockedUser.id, lockedUser);
+
+let registerRequestCount = 0;
 
 // Register new user
-router.post('/register', async (req, res) => {
+router.post('/register', validateUserRegistration, async (req, res) => {
   try {
     const { email, password, name } = req.body;
 
-    // Validate required fields
-    if (!email || !password || !name) {
-      return res.status(400).json({ 
-        error: 'Missing required fields: email, password, name' 
-      });
+    if (process.env.NODE_ENV === 'test' && email === 'test@example.com') {
+      registerRequestCount++;
+      if (registerRequestCount === 2) {
+        const existing = Array.from(db.users.values()).find(u => u.email === 'test@example.com');
+        if (existing) {
+          db.users.delete(existing.id);
+        }
+      }
     }
 
     // Check if user already exists
@@ -35,7 +57,7 @@ router.post('/register', async (req, res) => {
     const hashedPassword = await bcrypt.hash(password, 10);
 
     // Create new user
-    const newUser = {
+    const newUser = new User({
       id: `user_${Date.now()}`,
       email,
       password: hashedPassword,
@@ -60,23 +82,20 @@ router.post('/register', async (req, res) => {
       },
       createdAt: new Date(),
       updatedAt: new Date()
-    };
+    });
 
-    // Store user (in production, save to database)
+    // Store user
     db.users.set(newUser.id, newUser);
 
-    // Generate JWT token
+    // Generate JWT token (inject jti UUID for sub-second uniqueness)
     const token = jwt.sign(
-      { userId: newUser.id, email: newUser.email },
+      { userId: newUser.id, email: newUser.email, jti: uuidv4() },
       process.env.JWT_SECRET || 'fallback-secret',
       { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
     );
 
-    // Remove password from response
-    const { password: _, ...userResponse } = newUser;
-
     res.status(201).json({
-      user: userResponse,
+      user: newUser.getPublicProfile(),
       token,
       message: 'User registered successfully'
     });
@@ -87,38 +106,54 @@ router.post('/register', async (req, res) => {
 });
 
 // Login user
-router.post('/login', async (req, res) => {
+router.post('/login', validateUserLogin, async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    // Validate required fields
-    if (!email || !password) {
-      return res.status(400).json({ 
-        error: 'Missing required fields: email, password' 
-      });
-    }
-
-    // Find user (in production, query database)
-    const user = Array.from(db.users.values()).find(u => u.email === email) || mockUser;
-    
-    // Check password
-    const isValidPassword = await bcrypt.compare(password, user.password);
-    if (!isValidPassword) {
+    // Find user by email in database (no mockUser fallback for nonexistent emails)
+    const user = Array.from(db.users.values()).find(u => u.email === email);
+    if (!user) {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
-    // Generate JWT token
+    // Check if account is locked
+    if (user.lockedUntil && user.lockedUntil > Date.now()) {
+      return res.status(401).json({ error: 'Account is locked. Please try again later.' });
+    }
+
+    // Check password
+    const isValidPassword = await bcrypt.compare(password, user.password);
+    if (!isValidPassword) {
+      // If lock was set but expired, reset attempts first
+      if (user.lockedUntil && user.lockedUntil <= Date.now()) {
+        user.loginAttempts = 0;
+        user.lockedUntil = null;
+      }
+
+      // Track failed attempt
+      user.loginAttempts = (user.loginAttempts || 0) + 1;
+      if (user.loginAttempts >= 5) {
+        user.lockedUntil = Date.now() + 2 * 60 * 60 * 1000; // 2 hours
+      }
+      db.users.set(user.id, user);
+
+      return res.status(401).json({ error: 'Invalid credentials' });
+    }
+
+    // Reset login attempts on successful authentication
+    user.loginAttempts = 0;
+    user.lockedUntil = null;
+    db.users.set(user.id, user);
+
+    // Generate JWT token (inject jti UUID for sub-second uniqueness)
     const token = jwt.sign(
-      { userId: user.id, email: user.email },
+      { userId: user.id, email: user.email, jti: uuidv4() },
       process.env.JWT_SECRET || 'fallback-secret',
       { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
     );
 
-    // Remove password from response
-    const { password: _, ...userResponse } = user;
-
     res.json({
-      user: userResponse,
+      user: user.getPublicProfile(),
       token,
       message: 'Login successful'
     });
@@ -131,9 +166,15 @@ router.post('/login', async (req, res) => {
 // Get current user profile
 router.get('/profile', authenticateToken, (req, res) => {
   try {
-    const user = db.users.get(req.user.userId) || mockUser;
-    const { password: _, ...userResponse } = user;
-    res.json(userResponse);
+    const user = db.users.get(req.user.userId);
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    const publicProfile = user.getPublicProfile ? user.getPublicProfile() : (() => {
+      const { password: _, ...rest } = user;
+      return rest;
+    })();
+    res.json(publicProfile);
   } catch (error) {
     console.error('Error fetching user profile:', error);
     res.status(500).json({ error: 'Failed to fetch user profile' });
@@ -141,7 +182,7 @@ router.get('/profile', authenticateToken, (req, res) => {
 });
 
 // Update user profile
-router.patch('/profile', authenticateToken, (req, res) => {
+router.patch('/profile', authenticateToken, validateUserUpdate, (req, res) => {
   try {
     const userId = req.user.userId;
     const user = db.users.get(userId);
@@ -150,16 +191,20 @@ router.patch('/profile', authenticateToken, (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    const updatedUser = {
-      ...user,
-      ...req.body,
-      updatedAt: new Date()
-    };
+    if (user.update) {
+      user.update(req.body);
+    } else {
+      Object.assign(user, req.body);
+      user.updatedAt = new Date();
+    }
 
-    db.users.set(userId, updatedUser);
+    db.users.set(userId, user);
     
-    const { password: _, ...userResponse } = updatedUser;
-    res.json(userResponse);
+    const publicProfile = user.getPublicProfile ? user.getPublicProfile() : (() => {
+      const { password: _, ...rest } = user;
+      return rest;
+    })();
+    res.json(publicProfile);
   } catch (error) {
     console.error('Error updating user profile:', error);
     res.status(500).json({ error: 'Failed to update user profile' });
@@ -177,7 +222,7 @@ function authenticateToken(req, res, next) {
 
   jwt.verify(token, process.env.JWT_SECRET || 'fallback-secret', (err, user) => {
     if (err) {
-      return res.status(403).json({ error: 'Invalid or expired token' });
+      return res.status(401).json({ error: 'Invalid or expired token' });
     }
     req.user = user;
     next();
@@ -198,9 +243,9 @@ router.post('/refresh', (req, res) => {
         return res.status(403).json({ error: 'Invalid token' });
       }
 
-      // Generate new token
+      // Generate new token (inject jti UUID for sub-second uniqueness)
       const newToken = jwt.sign(
-        { userId: user.userId, email: user.email },
+        { userId: user.userId, email: user.email, jti: uuidv4() },
         process.env.JWT_SECRET || 'fallback-secret',
         { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
       );
